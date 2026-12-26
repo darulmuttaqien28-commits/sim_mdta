@@ -137,7 +137,7 @@
   <!-- =====================================================================
        1. HALAMAN LOGIN (PENGURUS/USTADZ & MODE SANTRI AKSES TERBATAS)
   ====================================================================== -->
-  <div id="login-view" class="min-h-screen bg-mosque flex items-center justify-center p-4 sm:p-6 no-print hidden">
+  <div id="login-view" class="min-h-screen bg-mosque flex items-center justify-center p-4 sm:p-6 no-print">
     <div class="max-w-5xl w-full rounded-3xl shadow-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 border border-emerald-500/30">
 
       <!-- Panel Kiri: Identitas Madrasah & Ornamen Kaligrafi Islami -->
@@ -314,7 +314,7 @@
 <!-- =====================================================================
        2. APLIKASI UTAMA (DASHBOARD SHELL)
   ====================================================================== -->
-  <div id="app-view" class="min-h-screen flex flex-col lg:flex-row">
+  <div id="app-view" class="min-h-screen flex flex-col lg:flex-row hidden">
     <div id="mobile-backdrop" onclick="setMobileSidebar(false)" class="fixed inset-0 bg-slate-900/50 z-40 hidden lg:hidden no-print"></div>
 
     <!-- SIDEBAR -->
@@ -474,9 +474,12 @@
                     Simpan Saldo
                   </button>
                 </form>
-                <button type="button" onclick="confirmResetKeuangan()" class="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-sm whitespace-nowrap">
-                  Reset Keuangan ke Nol
-                </button>
+                <div class="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <span class="text-[10px] text-emerald-100">Aksi pengelolaan kas</span>
+                  <button type="button" id="btn-reset-keuangan" onclick="confirmResetKeuangan()" class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 focus:outline-none focus:ring-2 focus:ring-rose-300 text-white text-xs font-extrabold shadow-sm whitespace-nowrap">
+                    Reset Keuangan ke Nol
+                  </button>
+                </div>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1784,18 +1787,32 @@
     }
 
     function getStudentArrears() {
-      const aktif = db.santri.filter(s => s.status === 'Aktif');
+      // Bangun indeks pembayaran sekali. Versi lama memindai seluruh transaksi
+      // untuk setiap santri pada setiap minggu (O(santri x minggu x transaksi)),
+      // yang membuat dashboard tersendat ketika data bertambah.
+      const paidByStudent = new Map();
+      const transactions = Array.isArray(db.transactions) ? db.transactions : [];
+      for (const trx of transactions) {
+        if (!trx || trx.jenis !== 'SPP_MASUK' || !trx.santri_id) continue;
+        const week = Number(trx.minggu_ke);
+        if (!Number.isFinite(week) || week < 1) continue;
+        if (!paidByStudent.has(trx.santri_id)) paidByStudent.set(trx.santri_id, new Set());
+        paidByStudent.get(trx.santri_id).add(week);
+      }
+
+      const currentWeek = Math.max(0, Math.min(53, Number(db.currentWeek) || 0));
       const list = [];
-      aktif.forEach(s => {
+      for (const santri of (Array.isArray(db.santri) ? db.santri : [])) {
+        if (santri.status !== 'Aktif') continue;
+        const paidWeeks = paidByStudent.get(santri.id) || new Set();
         const unpaidWeeks = [];
-        for (let w = 1; w <= db.currentWeek; w++) {
-          const isPaid = db.transactions.some(t => t.jenis === 'SPP_MASUK' && t.santri_id === s.id && Number(t.minggu_ke) === w);
-          if (!isPaid) unpaidWeeks.push(w);
+        for (let week = 1; week <= currentWeek; week++) {
+          if (!paidWeeks.has(week)) unpaidWeeks.push(week);
         }
-        if (unpaidWeeks.length > 0) {
-          list.push({ santri: s, unpaidWeeks, nominal: unpaidWeeks.length * SPP_TARIFF });
+        if (unpaidWeeks.length) {
+          list.push({ santri, unpaidWeeks, nominal: unpaidWeeks.length * SPP_TARIFF });
         }
-      });
+      }
       return list;
     }
 
@@ -4312,14 +4329,24 @@ const loginSelEl = document.getElementById('loginUserSelect');
         'Reset Seluruh Keuangan ke Nol',
         'Tindakan ini akan menghapus seluruh riwayat transaksi pemasukan dan pengeluaran, riwayat jasa guru, pengajuan pembayaran DANA, serta saldo awal. Saldo kas akan menjadi Rp 0. Data santri, guru, akun, dan pengaturan jasa bulanan TIDAK dihapus. Tindakan ini tidak dapat dibatalkan. Lanjutkan?',
         () => {
-          const previous = { transactions: db.transactions, danaRequests: db.danaRequests, saldoAwal: db.saldoAwal };
+          const previous = {
+            transactions: db.transactions,
+            danaRequests: db.danaRequests,
+            saldoAwal: db.saldoAwal
+          };
           db.transactions = [];
           db.danaRequests = [];
           db.saldoAwal = 0;
           try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+            // Simpan dahulu secara sinkron agar hasil reset tidak tertimpa render
+            // atau navigasi modul berikutnya.
+            const serialized = JSON.stringify(db);
+            localStorage.setItem(STORAGE_KEY, serialized);
             clearTimeout(syncTimer);
-            syncTimer = setTimeout(() => pushToGoogleDrive(), 600);
+            syncTimer = setTimeout(() => {
+              if (!isSyncingCloud) pushToGoogleDrive();
+            }, 600);
+            renderSidebarNav();
             renderActiveModule();
             showToast('Data keuangan berhasil direset. Saldo kas sekarang Rp 0.', 'success');
           } catch (e) {
@@ -4612,6 +4639,19 @@ const loginSelEl = document.getElementById('loginUserSelect');
 
       el.innerHTML = `
         <div class="space-y-5">
+          ${isFullFinance ? `
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4 rounded-2xl border border-rose-200 bg-rose-50">
+              <div>
+                <p class="text-sm font-extrabold text-rose-900">Pengaturan Keuangan</p>
+                <p class="text-xs text-rose-700">Tombol reset tersedia setiap kali modul Keuangan dibuka kembali.</p>
+              </div>
+              <button type="button" id="btn-reset-keuangan"
+                onclick="confirmResetKeuangan()"
+                class="inline-flex items-center justify-center px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 focus:outline-none focus:ring-2 focus:ring-rose-300 text-white text-xs font-extrabold shadow-sm whitespace-nowrap">
+                Reset Keuangan ke Nol
+              </button>
+            </div>
+          ` : ''}
           ${!isFullFinance ? `
             <div class="p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
